@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	pb "github.com/brotherlogic/scraper/proto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -76,7 +79,7 @@ func TestRemoteScrapeSuccessMetrics(t *testing.T) {
 
 	initialSuccess := testutil.ToFloat64(remoteScrapesTotal.WithLabelValues("success"))
 
-	res, err := s.fallbackScrapeDo("http://example.com")
+	res, err := s.fallbackScrapeDo(context.Background(), "http://example.com")
 	if err != nil {
 		t.Fatalf("fallbackScrapeDo failed: %v", err)
 	}
@@ -106,7 +109,7 @@ func TestRemoteScrapeFailureMetricsStatus(t *testing.T) {
 
 	initialFailure := testutil.ToFloat64(remoteScrapesTotal.WithLabelValues("failure"))
 
-	_, err := s.fallbackScrapeDo("http://example.com")
+	_, err := s.fallbackScrapeDo(context.Background(), "http://example.com")
 	if err == nil {
 		t.Fatalf("expected error from fallbackScrapeDo on 500 status")
 	}
@@ -132,7 +135,7 @@ func TestRemoteScrapeFailureMetricsNetwork(t *testing.T) {
 
 	initialFailure := testutil.ToFloat64(remoteScrapesTotal.WithLabelValues("failure"))
 
-	_, err := s.fallbackScrapeDo("http://example.com")
+	_, err := s.fallbackScrapeDo(context.Background(), "http://example.com")
 	if err == nil {
 		t.Fatalf("expected error from fallbackScrapeDo on network error")
 	}
@@ -147,7 +150,7 @@ func TestRemoteScrapeNoToken(t *testing.T) {
 	os.Unsetenv("SCRAPE_DO_TOKEN")
 
 	s := Server{}
-	_, err := s.fallbackScrapeDo("http://example.com")
+	_, err := s.fallbackScrapeDo(context.Background(), "http://example.com")
 	if err == nil {
 		t.Fatalf("expected error when token is unset")
 	}
@@ -170,6 +173,152 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(body, "scraper_remote_scrapes_total") {
 		t.Errorf("expected metrics output to contain scraper_remote_scrapes_total, got: %s", body)
+	}
+}
+
+func TestScrapeBoundedCancelTimeout(t *testing.T) {
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	var cancelTimedOut atomic.Bool
+
+	s := Server{
+		cancelTimeout: 50 * time.Millisecond,
+		newChrome: func(ctx context.Context) (context.Context, context.CancelFunc, error) {
+			return ctx, func() {
+				<-unblock
+			}, nil
+		},
+		runChrome: func(ctx context.Context, url string) (string, error) {
+			return "<html><body>ok</body></html>", nil
+		},
+		onCancelHang: func(chromeCtx context.Context) {
+			cancelTimedOut.Store(true)
+		},
+	}
+
+	start := time.Now()
+	resp, err := s.Scrape(context.Background(), &pb.ScrapeRequest{Url: "https://example.com"})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("Scrape returned unexpected error: %v", err)
+	}
+	if resp.GetBody() != "<html><body>ok</body></html>" {
+		t.Errorf("unexpected body: %q", resp.GetBody())
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Errorf("Scrape took too long during hung cancel: %v", elapsed)
+	}
+	if !cancelTimedOut.Load() {
+		t.Errorf("expected onCancelHang hook to fire on hung teardown")
+	}
+}
+
+func TestScrapeClosesChromeBeforeFallback(t *testing.T) {
+	t.Setenv("SCRAPE_DO_TOKEN", "test-token")
+
+	var chromeClosed atomic.Bool
+	var closedDuringFallback atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		closedDuringFallback.Store(chromeClosed.Load())
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("<html><body>Remote fallback</body></html>"))
+	}))
+	defer ts.Close()
+
+	s := Server{
+		httpClient:  ts.Client(),
+		scrapeDoURL: ts.URL,
+		newChrome: func(ctx context.Context) (context.Context, context.CancelFunc, error) {
+			return ctx, func() {
+				chromeClosed.Store(true)
+			}, nil
+		},
+		runChrome: func(ctx context.Context, url string) (string, error) {
+			return "<html><title>Just a moment...</title></html>", nil
+		},
+	}
+
+	resp, err := s.Scrape(context.Background(), &pb.ScrapeRequest{Url: "https://example.com"})
+	if err != nil {
+		t.Fatalf("Scrape failed: %v", err)
+	}
+	if resp.GetBody() != "<html><body>Remote fallback</body></html>" {
+		t.Errorf("unexpected body: %q", resp.GetBody())
+	}
+	if !chromeClosed.Load() {
+		t.Errorf("expected Chrome context to be closed")
+	}
+	if !closedDuringFallback.Load() {
+		t.Errorf("expected Chrome to be closed before fallbackScrapeDo executed")
+	}
+}
+
+func TestScrapePropagatesContext(t *testing.T) {
+	type ctxKey struct{}
+	const sentinel = "propagated-value"
+
+	var sawValue atomic.Bool
+	s := Server{
+		newChrome: func(ctx context.Context) (context.Context, context.CancelFunc, error) {
+			if v, ok := ctx.Value(ctxKey{}).(string); ok && v == sentinel {
+				sawValue.Store(true)
+			}
+			return ctx, func() {}, nil
+		},
+		runChrome: func(ctx context.Context, url string) (string, error) {
+			return "<html><body>ok</body></html>", nil
+		},
+	}
+
+	reqCtx := context.WithValue(context.Background(), ctxKey{}, sentinel)
+	if _, err := s.Scrape(reqCtx, &pb.ScrapeRequest{Url: "https://example.com"}); err != nil {
+		t.Fatalf("Scrape failed: %v", err)
+	}
+	if !sawValue.Load() {
+		t.Errorf("expected incoming gRPC context to be propagated to newChrome")
+	}
+
+	t.Setenv("SCRAPE_DO_TOKEN", "test-token")
+	serverUnblock := make(chan struct{})
+	t.Cleanup(func() { close(serverUnblock) })
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-serverUnblock:
+		}
+	}))
+	defer ts.Close()
+
+	fallbackServer := Server{
+		httpClient:  ts.Client(),
+		scrapeDoURL: ts.URL,
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err := fallbackServer.fallbackScrapeDo(cancelCtx, "http://example.com")
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled error, got: %v", err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Errorf("fallbackScrapeDo took too long after context cancellation: %v", elapsed)
+	}
+}
+
+func TestDefaultHTTPClientHasTimeout(t *testing.T) {
+	if (&Server{}).getHTTPClient().Timeout <= 0 {
+		t.Errorf("expected default HTTP client to have a positive timeout")
 	}
 }
 
